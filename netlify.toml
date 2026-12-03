@@ -1,0 +1,4 @@
+# Netlify hosts only the website (public folder). The matching server runs on Render.
+[build]
+  publish = "public"
+  command = ""
