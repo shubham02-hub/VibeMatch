@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>VibeMatch — connection check</title>
+<style>
+  body{font-family:system-ui,sans-serif;background:#0c0b14;color:#f3f1fa;max-width:640px;margin:0 auto;padding:24px;line-height:1.45}
+  h1{font-size:22px;margin:0 0 4px} p.sub{color:#a19cb5;margin:0 0 20px;font-size:14px}
+  .row{background:#16141f;border:1px solid #2a2638;border-radius:12px;padding:12px 14px;margin:10px 0}
+  .row b{display:block;margin-bottom:4px}
+  .ok{color:#2ee66b} .bad{color:#ff5c5c} .wait{color:#ffd27a}
+  .fix{font-size:13px;color:#a19cb5;margin-top:6px}
+  code{background:#00000066;padding:1px 6px;border-radius:5px;font-size:12px;word-break:break-all}
+  button{background:linear-gradient(120deg,#ff5c8a,#7c5cff);border:0;color:#fff;font-weight:600;padding:12px 22px;border-radius:99px;font-size:15px;cursor:pointer;margin-top:8px}
+  #copy{background:#262236;font-size:13px;padding:8px 14px}
+</style>
+</head>
+<body>
+<h1>Connection check</h1>
+<p class="sub">Run this on the phone or laptop where the call fails. It tests the 3 things a video call needs.</p>
+<div id="out"></div>
+<button id="run">Run check again</button> <button id="copy">Copy result</button>
+<script src="config.js"></script>
+<script>
+const out = document.getElementById('out');
+const SERVER = (window.VIBEMATCH_SERVER || '').replace(/\/$/, '');
+const log = [];
+function row(title, status, detail, fix) {
+  const cls = status === 'OK' ? 'ok' : status === 'WAIT' ? 'wait' : 'bad';
+  const icon = status === 'OK' ? '✅' : status === 'WAIT' ? '⏳' : '❌';
+  const d = document.createElement('div'); d.className = 'row';
+  d.innerHTML = `<b class="${cls}">${icon} ${title}</b><div>${detail}</div>${fix ? `<div class="fix">👉 ${fix}</div>` : ''}`;
+  out.appendChild(d);
+  log.push(`${icon} ${title}: ${detail.replace(/<[^>]+>/g, '')}${fix ? ' | FIX: ' + fix.replace(/<[^>]+>/g, '') : ''}`);
+  return d;
+}
+
+// Try to get a "relay" candidate from one TURN URL. Getting one = TURN login + network path both work.
+function testTurn(server, ms = 8000) {
+  return new Promise(resolve => {
+    let done = false, pc;
+    const finish = (ok, why) => { if (done) return; done = true; try { pc.close(); } catch (e) {} resolve({ ok, why }); };
+    try {
+      pc = new RTCPeerConnection({ iceServers: [server], iceTransportPolicy: 'relay' });
+    } catch (e) { return resolve({ ok: false, why: 'bad config: ' + e.message }); }
+    pc.createDataChannel('t');
+    pc.onicecandidate = e => {
+      if (e.candidate && / relay /.test(e.candidate.candidate)) finish(true, 'relay address received');
+      if (!e.candidate) finish(false, 'no relay address (wrong username/password, or network blocks it)');
+    };
+    pc.onicecandidateerror = e => { if (e.errorCode === 401) finish(false, 'wrong username/password (401)'); };
+    pc.createOffer().then(o => pc.setLocalDescription(o));
+    setTimeout(() => finish(false, 'timed out — network blocks this port'), ms);
+  });
+}
+
+async function run() {
+  out.innerHTML = ''; log.length = 0;
+  log.push('Page: ' + location.href + ' | Server: ' + (SERVER || '(same site)') + ' | ' + navigator.userAgent);
+
+  // 1. Is this page running the latest app code?
+  try {
+    const js = await (await fetch('app.js?nocache=' + Date.now())).text();
+    if (js.includes("'get-ice'")) row('Website code is up to date', 'OK', 'app.js has TURN support.');
+    else row('Website code is OLD', 'BAD', 'This site is still serving the old app.js without TURN support — calls will use STUN only.',
+      'Upload the new <code>public/app.js</code> to the site that serves this page (Netlify), then hard-refresh (Ctrl+Shift+R).');
+  } catch (e) { row('Could not read app.js', 'BAD', e.message); }
+
+  // 2. Does the server hand out TURN?
+  let ice;
+  try {
+    const r = await fetch((SERVER || '') + '/api/ice?nocache=' + Date.now());
+    if (!r.ok) throw new Error('HTTP ' + r.status + (r.status === 404 ? ' — server is running OLD code (no /api/ice)' : ''));
+    ice = await r.json();
+    const turns = ice.servers.filter(s => [].concat(s.urls).some(u => /^turns?:/.test(u)));
+    if (turns.length) row('Server sends TURN details', 'OK', `Source: <code>${ice.source}</code><br>${turns.map(s => [].concat(s.urls).map(u => `<code>${u}</code>`).join(' ')).join('<br>')}`);
+    else row('Server has NO TURN set', 'BAD', `Source: <code>${ice.source}</code>`,
+      'On Render → Environment, check <code>TURN_URL</code>, <code>TURN_USERNAME</code>, <code>TURN_CREDENTIAL</code> are spelled exactly like this, then Save, rebuild, and deploy.');
+  } catch (e) {
+    row('Cannot reach the server', 'BAD', e.message,
+      'Check <code>config.js</code> has your Render URL, and that the latest <code>server.js</code> is deployed on Render. Free servers sleep: open the Render URL once and wait 1 minute.');
+    return done();
+  }
+
+  // 3. Does each TURN address actually work from THIS network?
+  const turnServers = [];
+  ice.servers.forEach(s => [].concat(s.urls).filter(u => /^turns?:/.test(u)).forEach(u => turnServers.push({ urls: u, username: s.username, credential: s.credential })));
+  if (!turnServers.length) return done();
+  const pending = row('Testing TURN from this network…', 'WAIT', 'Takes up to 8 seconds.');
+  const results = await Promise.all(turnServers.map(async s => ({ url: s.urls, ...(await testTurn(s)) })));
+  pending.remove();
+  const anyOk = results.some(r => r.ok);
+  const auth = results.some(r => /401/.test(r.why));
+  row(anyOk ? 'TURN relay works from this network' : 'TURN relay is NOT working', anyOk ? 'OK' : 'BAD',
+    results.map(r => `${r.ok ? '✅' : '❌'} <code>${r.url}</code> — ${r.why}`).join('<br>'),
+    anyOk ? '' : auth
+      ? 'Password is wrong: in Render, re-copy <code>TURN_CREDENTIAL</code> from Metered (use the copy icon, no spaces), then Save, rebuild, and deploy.'
+      : 'Check the username/password on Render match the Metered credential. If they do, the free plan may only allow <code>standard.relay.metered.ca</code> — tell Claude what this page shows.');
+  done();
+}
+function done() {
+  const ok = !log.some(l => l.startsWith('❌'));
+  row(ok ? 'All checks passed' : 'Something needs fixing', ok ? 'OK' : 'BAD',
+    ok ? 'If calls still fail, run this page on BOTH devices — the other side may be the problem.' : 'Fix the first ❌ above, then run again.');
+}
+document.getElementById('run').onclick = run;
+document.getElementById('copy').onclick = () => navigator.clipboard.writeText(log.join('\n')).then(() => alert('Copied — paste it to Claude'));
+run();
+</script>
+</body>
+</html>
